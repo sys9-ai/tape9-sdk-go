@@ -77,11 +77,16 @@ type ReadResult struct {
 }
 
 type contentPart struct {
-	Offset       int64   `json:"offset"`
-	ByteCount    int64   `json:"byte_count"`
-	SegmentBytes []int64 `json:"segment_bytes"`
-	Source       string  `json:"source"`
-	URL          string  `json:"url"`
+	ByteCount int64            `json:"byte_count"`
+	Position  *int64           `json:"position"`
+	Segments  []contentSegment `json:"segments"`
+	Source    string           `json:"source"`
+	URL       string           `json:"url"`
+}
+
+type contentSegment struct {
+	StoredBytes  int64 `json:"stored_bytes"`
+	LogicalBytes int64 `json:"logical_bytes"`
 }
 
 type contentResponse struct {
@@ -149,10 +154,7 @@ func (c *Client) downloadSegments(ctx context.Context, targets []segmentTarget, 
 	if len(targets) != len(parts) {
 		return fmt.Errorf("content target count mismatch: %d != %d", len(targets), len(parts))
 	}
-	var decoder interface {
-		DecodeAll(input, dst []byte) ([]byte, error)
-		Close()
-	}
+	var decoder zstdDecoder
 	if payloadFormat == payloadFormatFramedZstdV1 {
 		zstdDecoder, err := newFramedZstdDecoder()
 		if err != nil {
@@ -208,10 +210,7 @@ func closeSegmentPayloads(payloads []io.ReadCloser) {
 	}
 }
 
-func writeSegmentPayload(w io.Writer, payload io.Reader, payloadFormat payloadFormat, decoder interface {
-	DecodeAll(input, dst []byte) ([]byte, error)
-	Close()
-}) error {
+func writeSegmentPayload(w io.Writer, payload io.Reader, payloadFormat payloadFormat, decoder zstdDecoder) error {
 	switch payloadFormat {
 	case payloadFormatIdentity:
 		_, err := io.Copy(w, payload)
