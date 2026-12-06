@@ -74,19 +74,30 @@ type ReadResult struct {
 
 	// Metrics reports content and part download timings for this read.
 	Metrics ReadMetrics
+
+	// End is the offset after the last byte of the snapshot the read saw, or
+	// -1 when the tape's offsets are unknown. See ReadRange for offsets.
+	End int64
+
+	// Hidden is the run of offsets retention hid before End, or the zero Span
+	// when it hid none.
+	Hidden Span
+
+	// ResumeToken continues after the snapshot the read saw, as from Pull.
+	// Read always sets it; ReadRange sets it only when the range reached End.
+	ResumeToken ResumeToken
 }
 
+// contentPart is one part of a content listing. A partial part, which only a
+// ranged read lists, has no ByteCount: its body is whole stored records, and
+// its Tape9-Logical-Start header says where the first one starts.
 type contentPart struct {
-	ByteCount int64            `json:"byte_count"`
-	Position  *int64           `json:"position"`
-	Segments  []contentSegment `json:"segments"`
-	Source    string           `json:"source"`
-	URL       string           `json:"url"`
-}
-
-type contentSegment struct {
-	StoredBytes  int64 `json:"stored_bytes"`
-	LogicalBytes int64 `json:"logical_bytes"`
+	ByteCount    int64  `json:"byte_count"`
+	Partial      bool   `json:"partial"`
+	LogicalStart *int64 `json:"logical_start"`
+	LogicalBytes *int64 `json:"logical_bytes"`
+	Source       string `json:"source"`
+	URL          string `json:"url"`
 }
 
 type contentResponse struct {
@@ -96,7 +107,22 @@ type contentResponse struct {
 	PayloadFormat string        `json:"payload_format"`
 	RetainApplied bool          `json:"retain_applied"`
 	DroppedBytes  int64         `json:"dropped_bytes"`
+	LogicalEnd    *int64        `json:"logical_end"`
+	LogicalHidden *Span         `json:"logical_hidden"`
 	Parts         []contentPart `json:"parts"`
+}
+
+// offsets returns the listing's End and Hidden for a result: -1 and the zero
+// Span when the server reports no offsets.
+func (r contentResponse) offsets() (int64, Span) {
+	if r.LogicalEnd == nil {
+		return -1, Span{}
+	}
+	var hidden Span
+	if r.LogicalHidden != nil {
+		hidden = *r.LogicalHidden
+	}
+	return *r.LogicalEnd, hidden
 }
 
 type contentFrom string
@@ -110,6 +136,10 @@ type contentOptions struct {
 	from               contentFrom
 	allowMissing       bool
 	prefixLogicalBytes int64
+	// ranged narrows the read to the offsets [logicalFrom, logicalTo).
+	ranged      bool
+	logicalFrom int64
+	logicalTo   int64
 }
 
 type segmentTarget struct {
@@ -144,6 +174,9 @@ func (c *Client) Read(ctx context.Context, spaceID string, tapeID string, w io.W
 		RetainApplied: pullResult.RetainApplied,
 		DroppedBytes:  pullResult.DroppedBytes,
 		Metrics:       pullResult.Metrics,
+		End:           pullResult.End,
+		Hidden:        pullResult.Hidden,
+		ResumeToken:   pullResult.ResumeToken,
 	}, nil
 }
 
@@ -464,6 +497,12 @@ func (c *Client) content(ctx context.Context, spaceID string, tapeID string, opt
 		}
 		if opts.prefixLogicalBytes > 0 {
 			values.Set("prefix_logical_bytes", strconv.FormatInt(opts.prefixLogicalBytes, 10))
+		}
+		if opts.ranged {
+			values.Set("logical_from", strconv.FormatInt(opts.logicalFrom, 10))
+			if opts.logicalTo != End {
+				values.Set("logical_to", strconv.FormatInt(opts.logicalTo, 10))
+			}
 		}
 		req.URL.RawQuery = values.Encode()
 		c.applySpaceSecret(req)

@@ -160,6 +160,15 @@ type PullResult struct {
 
 	// Metrics reports content and part download timings for this pull.
 	Metrics ReadMetrics
+
+	// End is the offset after the last byte of the snapshot the pull saw, or
+	// -1 when the tape's offsets are unknown or NoChange is true. See
+	// ReadRange for offsets.
+	End int64
+
+	// Hidden is the run of offsets retention hid before End, or the zero Span
+	// when it hid none or NoChange is true.
+	Hidden Span
 }
 
 // Pull performs one caller-managed content pull.
@@ -270,6 +279,7 @@ func noChangePullResult(token ResumeToken, contentDuration time.Duration) PullRe
 		ResumeToken: token,
 		NoChange:    true,
 		Metrics:     metrics,
+		End:         -1,
 	}
 }
 
@@ -290,6 +300,7 @@ func (c *Client) pullContent(ctx context.Context, contentURL *url.URL, content c
 		metrics.Total = contentDuration
 	}
 
+	end, hidden := content.offsets()
 	return PullResult{
 		ResumeToken:   ResumeToken{raw: content.ResumeToken},
 		Closed:        content.Closed,
@@ -297,5 +308,7 @@ func (c *Client) pullContent(ctx context.Context, contentURL *url.URL, content c
 		RetainApplied: content.RetainApplied,
 		DroppedBytes:  content.DroppedBytes,
 		Metrics:       metrics,
+		End:           end,
+		Hidden:        hidden,
 	}, nil
 }

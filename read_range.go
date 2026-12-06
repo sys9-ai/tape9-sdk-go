@@ -4,225 +4,245 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 )
 
-// Piece is a run of a tape's payload that starts at Position.
+// End is the to offset that makes ReadRange read through the tape's end.
+const End int64 = math.MaxInt64
+
+// logicalStartHeader gives, on a partial part's response, the offset where
+// the body's first record starts: at or before the part's window.
+const logicalStartHeader = "Tape9-Logical-Start"
+
+// Span is the run of offsets [From, To).
+type Span struct {
+	// From is the span's first offset.
+	From int64 `json:"from"`
+
+	// To is the offset after the span's last byte.
+	To int64 `json:"to"`
+}
+
+// ReadRange writes the visible bytes between offsets from and to of what was
+// appended to the tape to w. End as to reads through the tape's end.
 //
-// A position is a byte offset into the tape's payload as it was appended,
-// counted from the incarnation's first byte. Retention hides a run of bytes
-// but never renumbers the rest, so a position names the same byte while the
-// incarnation lives.
-type Piece struct {
-	// Position is the position of Data's first byte.
-	Position int64
-
-	// Data is the payload from Position on.
-	Data []byte
-}
-
-// RangeResult describes one ReadRange or ReadTail.
-type RangeResult struct {
-	// Pieces are the visible bytes of the range in order. Retention dropped the
-	// bytes between two consecutive pieces.
-	Pieces []Piece
-
-	// First is the position of the tape's first visible byte, so a range whose
-	// first piece starts there has nothing visible before it.
-	First int64
-
-	// End is the position after the tape's last byte.
-	End int64
-
-	// ResumeToken continues after End. Only ReadTail sets it.
-	ResumeToken ResumeToken
-
-	// Closed reports that the tape no longer accepts new bytes.
-	Closed bool
-
-	// RetainApplied reports whether retention hides bytes of the tape.
-	RetainApplied bool
-
-	// DroppedBytes is the number of stored payload bytes hidden by retention.
-	DroppedBytes int64
-
-	// Metrics reports content and download timings for this read.
-	Metrics ReadMetrics
-}
-
-// ReadRange reads the visible bytes between positions from and to. It
-// downloads and decodes only what holds them.
-func (c *Client) ReadRange(ctx context.Context, spaceID, tapeID string, from, to int64) (RangeResult, error) {
-	if from < 0 || to < from {
-		return RangeResult{}, fmt.Errorf("invalid range: %d to %d", from, to)
-	}
-	result, err := c.readRange(ctx, spaceID, tapeID, false, func(int64) (int64, int64) { return from, to })
-	if err != nil {
-		return RangeResult{}, err
-	}
-	result.ResumeToken = ResumeToken{}
-	return result, nil
-}
-
-// ReadTail reads the last n bytes of the tape, or every visible byte when
-// there are fewer, and returns the ResumeToken that continues after them.
+// An offset counts the bytes appended to the tape, uncompressed, from the
+// incarnation's first byte. Retention hides one run of offsets, reported as
+// ReadResult.Hidden, and never renumbers the rest, so a caller can record
+// offsets as it appends and read them back later.
 //
-// allowMissing treats a missing space or tape as an empty tape, as
-// PullOptions.AllowMissing does.
-func (c *Client) ReadTail(ctx context.Context, spaceID, tapeID string, n int64, allowMissing bool) (RangeResult, error) {
-	if n <= 0 {
-		return RangeResult{}, fmt.Errorf("tail length must be > 0")
-	}
-	return c.readRange(ctx, spaceID, tapeID, allowMissing, func(end int64) (int64, int64) { return max(end-n, 0), end })
-}
-
-// placedSegment is one visible Segment, placed at its position and addressed
-// inside the part that serves it.
-type placedSegment struct {
-	position     int64
-	logicalBytes int64
-	storedBytes  int64
-	target       segmentTarget
-	partStart    int64
-	wholePart    bool
-}
-
-// readRange reads the range span returns for the tape's end position.
-func (c *Client) readRange(ctx context.Context, spaceID, tapeID string, allowMissing bool, span func(end int64) (int64, int64)) (RangeResult, error) {
+// ReadRange downloads about the range, not the whole tape. The bytes written
+// start at from, or at Hidden.To when from falls inside the hidden run; bytes
+// before Hidden.From are followed directly by those from Hidden.To. A range
+// wholly inside the hidden run, or past the end, writes nothing.
+// ReadRange(0, End) writes what Read writes.
+//
+// A missing space or tape is an error, as for Read. A tape whose offsets are
+// unknown, because retention hid bytes before Tape counted their size, fails
+// with a 409 HTTPError.
+func (c *Client) ReadRange(ctx context.Context, spaceID, tapeID string, from, to int64, w io.Writer) (ReadResult, error) {
 	if !IsValidID(spaceID) {
-		return RangeResult{}, fmt.Errorf("invalid space_id: %q", spaceID)
+		return ReadResult{}, fmt.Errorf("invalid space_id: %q", spaceID)
 	}
 	if !IsValidID(tapeID) {
-		return RangeResult{}, fmt.Errorf("invalid tape_id: %q", tapeID)
+		return ReadResult{}, fmt.Errorf("invalid tape_id: %q", tapeID)
 	}
-	content, contentURL, contentDuration, err := c.content(ctx, spaceID, tapeID, contentOptions{from: contentFromStart, allowMissing: allowMissing})
+	if from < 0 || to < from {
+		return ReadResult{}, fmt.Errorf("invalid range: %d to %d", from, to)
+	}
+
+	content, contentURL, contentDuration, err := c.content(ctx, spaceID, tapeID, contentOptions{
+		from: contentFromStart, ranged: true, logicalFrom: from, logicalTo: to,
+	})
 	if err != nil {
-		return RangeResult{}, err
+		return ReadResult{}, err
 	}
-	format, targets, err := prepareContentDownload(contentURL, content)
+	// A server that predates ranged reads ignores the range and lists the
+	// whole tape without offsets.
+	if content.LogicalEnd == nil {
+		return ReadResult{}, fmt.Errorf("tape9 server does not support ranged reads")
+	}
+	format, err := storedPayloadFormat(content.PayloadFormat)
 	if err != nil {
-		return RangeResult{}, err
+		return ReadResult{}, err
 	}
-	segments, err := placeSegments(content.Parts, targets)
-	if err != nil {
-		return RangeResult{}, err
+	targets := make([]segmentTarget, len(content.Parts))
+	for index, part := range content.Parts {
+		if part.LogicalStart == nil || part.LogicalBytes == nil || *part.LogicalBytes <= 0 {
+			return ReadResult{}, fmt.Errorf("content part missing its offsets")
+		}
+		if !part.Partial && part.ByteCount <= 0 {
+			return ReadResult{}, fmt.Errorf("content part invalid byte_count: %d", part.ByteCount)
+		}
+		targets[index], err = resolveSegmentTarget(contentURL, part.URL)
+		if err != nil {
+			return ReadResult{}, fmt.Errorf("parse content part url: %w", err)
+		}
 	}
-	result := RangeResult{
-		ResumeToken:   ResumeToken{raw: content.ResumeToken},
+
+	end, hidden := content.offsets()
+	result := ReadResult{
 		Closed:        content.Closed,
+		TotalBytes:    content.TotalBytes,
 		RetainApplied: content.RetainApplied,
 		DroppedBytes:  content.DroppedBytes,
-		Metrics:       ReadMetrics{Content: contentDuration, SegmentSourceCounts: segmentSourceCounts(content.Parts)},
+		Metrics:       ReadMetrics{Content: contentDuration, SegmentCount: len(content.Parts), SegmentSourceCounts: segmentSourceCounts(content.Parts)},
+		End:           end,
+		Hidden:        hidden,
+		ResumeToken:   ResumeToken{raw: content.ResumeToken},
 	}
-	if len(segments) > 0 {
-		last := segments[len(segments)-1]
-		result.First, result.End = segments[0].position, last.position+last.logicalBytes
-	}
-	from, to := span(result.End)
-
 	var decoder zstdDecoder
 	if format == payloadFormatFramedZstdV1 {
 		framed, err := newFramedZstdDecoder()
 		if err != nil {
-			return RangeResult{}, err
+			return ReadResult{}, err
 		}
 		defer framed.Close()
 		decoder = framed
 	}
 	startedAt := time.Now()
-	for _, segment := range segments {
-		if segment.position+segment.logicalBytes <= from || segment.position >= to {
-			continue
-		}
+	// Parts are fetched in batches of parallel downloads and written in
+	// order, as Read does. A whole part streams through Read's download path,
+	// spilling to a temporary file when large; a partial part, at most one
+	// Segment of records, is decoded in memory and cut to its window.
+	for first := 0; first < len(content.Parts); first += defaultReadConcurrency {
+		parts := content.Parts[first:min(first+defaultReadConcurrency, len(content.Parts))]
+		stored := make([]io.ReadCloser, len(parts))
+		windows := make([][]byte, len(parts))
+		windowStoredBytes := make([]int64, len(parts))
 		fetchStartedAt := time.Now()
-		stored, err := c.downloadPlacedSegment(ctx, segment)
-		if err != nil {
-			return RangeResult{}, err
+		group, groupCtx := errgroup.WithContext(ctx)
+		for index, part := range parts {
+			target := targets[first+index]
+			group.Go(func() (err error) {
+				if part.Partial {
+					windows[index], windowStoredBytes[index], err = c.readPartialWindow(groupCtx, target, part, format)
+					return err
+				}
+				stored[index], err = c.downloadSegment(groupCtx, target.url, part.ByteCount, target.needsSecret)
+				return err
+			})
+		}
+		if err := group.Wait(); err != nil {
+			closeSegmentPayloads(stored)
+			return ReadResult{}, err
 		}
 		result.Metrics.SegmentFetch += time.Since(fetchStartedAt)
-		result.Metrics.SegmentCount++
-		result.Metrics.SegmentBytes += segment.storedBytes
-		var decoded bytes.Buffer
-		if err := writeSegmentPayload(&decoded, bytes.NewReader(stored), format, decoder); err != nil {
-			return RangeResult{}, fmt.Errorf("segment at position %d: %w", segment.position, err)
+		for index, part := range parts {
+			if part.Partial {
+				result.Metrics.SegmentBytes += windowStoredBytes[index]
+				err = writePayload(w, windows[index])
+			} else {
+				result.Metrics.SegmentBytes += part.ByteCount
+				err = writeWholePart(w, stored[index], part, format, decoder)
+			}
+			if err != nil {
+				closeSegmentPayloads(stored[index:])
+				return ReadResult{}, err
+			}
 		}
-		if int64(decoded.Len()) != segment.logicalBytes {
-			return RangeResult{}, fmt.Errorf("segment at position %d decoded %d bytes, want %d", segment.position, decoded.Len(), segment.logicalBytes)
-		}
-		data := decoded.Bytes()[max(from-segment.position, 0):min(to-segment.position, segment.logicalBytes)]
-		position := max(from, segment.position)
-		if count := len(result.Pieces); count > 0 && result.Pieces[count-1].Position+int64(len(result.Pieces[count-1].Data)) == position {
-			result.Pieces[count-1].Data = append(result.Pieces[count-1].Data, data...)
-			continue
-		}
-		result.Pieces = append(result.Pieces, Piece{Position: position, Data: data})
 	}
 	result.Metrics.Total = contentDuration + time.Since(startedAt)
 	return result, nil
 }
 
-// placeSegments lists a snapshot's Segments in tape order at the positions
-// their parts report.
-func placeSegments(parts []contentPart, targets []segmentTarget) ([]placedSegment, error) {
-	var segments []placedSegment
-	for index, part := range parts {
-		if part.Position == nil || len(part.Segments) == 0 {
-			return nil, fmt.Errorf("tape does not report positions")
-		}
-		position, partStart := *part.Position, int64(0)
-		for _, segment := range part.Segments {
-			segments = append(segments, placedSegment{
-				position:     position,
-				logicalBytes: segment.LogicalBytes,
-				storedBytes:  segment.StoredBytes,
-				target:       targets[index],
-				partStart:    partStart,
-				wholePart:    len(part.Segments) == 1,
-			})
-			position += segment.LogicalBytes
-			partStart += segment.StoredBytes
-		}
-		if partStart != part.ByteCount {
-			return nil, fmt.Errorf("content part segments hold %d stored bytes, byte_count is %d", partStart, part.ByteCount)
-		}
+// writeWholePart decodes a whole part's stored payload to w and closes it,
+// failing when it does not decode to exactly the part's listed size.
+func writeWholePart(w io.Writer, stored io.ReadCloser, part contentPart, format payloadFormat, decoder zstdDecoder) error {
+	counted := &countingWriter{w: w}
+	err := writeSegmentPayload(counted, stored, format, decoder)
+	if closeErr := stored.Close(); err == nil {
+		err = closeErr
 	}
-	return segments, nil
+	if err == nil && counted.n != *part.LogicalBytes {
+		err = fmt.Errorf("content part at offset %d decoded %d bytes, want %d", *part.LogicalStart, counted.n, *part.LogicalBytes)
+	}
+	return err
 }
 
-// downloadPlacedSegment downloads one Segment's stored bytes, with a Range
-// request when its part serves other Segments too.
-func (c *Client) downloadPlacedSegment(ctx context.Context, segment placedSegment) ([]byte, error) {
+// countingWriter counts the bytes written through it.
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+// Write implements io.Writer.
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// readPartialWindow downloads a partial part, whole stored records around its
+// window starting at its Tape9-Logical-Start, and returns exactly the decoded
+// bytes of its window [LogicalStart, LogicalStart+LogicalBytes), with the
+// stored byte count it downloaded.
+func (c *Client) readPartialWindow(ctx context.Context, target segmentTarget, part contentPart, format payloadFormat) ([]byte, int64, error) {
+	var decoder zstdDecoder
+	if format == payloadFormatFramedZstdV1 {
+		framed, err := newFramedZstdDecoder()
+		if err != nil {
+			return nil, 0, err
+		}
+		defer framed.Close()
+		decoder = framed
+	}
 	var stored []byte
+	var recordsStart int64
 	err := c.doWithRetry(ctx, func(attemptCtx context.Context) error {
 		attemptCtx, cancel := context.WithTimeout(attemptCtx, c.requestTimeout)
 		defer cancel()
 
-		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, segment.target.url.String(), nil)
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, target.url.String(), nil)
 		if err != nil {
 			return err
 		}
-		if segment.target.needsSecret {
+		if target.needsSecret {
 			c.applySpaceSecret(req)
-		}
-		want := http.StatusOK
-		if !segment.wholePart {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", segment.partStart, segment.partStart+segment.storedBytes-1))
-			want = http.StatusPartialContent
 		}
 		resp, err := c.http.Do(req)
 		if err != nil {
 			return err
 		}
 		defer resp.Body.Close()
-		if resp.StatusCode != want {
+		if resp.StatusCode != http.StatusOK {
 			return readResponseError(resp)
 		}
-		stored, err = readSegmentPayload(resp.Body, segment.storedBytes)
+		if recordsStart, err = strconv.ParseInt(resp.Header.Get(logicalStartHeader), 10, 64); err != nil {
+			return fmt.Errorf("partial content part has invalid %s: %q", logicalStartHeader, resp.Header.Get(logicalStartHeader))
+		}
+		// The server sends an exact Content-Length, so a short body is a
+		// transport failure to retry; a proxy may drop the length, so read to
+		// the end then, within the most one Segment can hold.
+		if resp.ContentLength >= 0 {
+			stored, err = readSegmentPayload(resp.Body, resp.ContentLength)
+			return err
+		}
+		stored, err = io.ReadAll(io.LimitReader(resp.Body, maxFramedZstdDecodedBytes+1))
+		if err == nil && len(stored) > maxFramedZstdDecodedBytes {
+			err = fmt.Errorf("partial content part exceeds %d bytes", maxFramedZstdDecodedBytes)
+		}
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return stored, nil
+
+	var decoded bytes.Buffer
+	if err := writeSegmentPayload(&decoded, bytes.NewReader(stored), format, decoder); err != nil {
+		return nil, 0, err
+	}
+	from := *part.LogicalStart - recordsStart
+	to := from + *part.LogicalBytes
+	if from < 0 || to > int64(decoded.Len()) {
+		return nil, 0, fmt.Errorf("content part decodes to offsets %d-%d, not covering %d-%d",
+			recordsStart, recordsStart+int64(decoded.Len()), *part.LogicalStart, *part.LogicalStart+*part.LogicalBytes)
+	}
+	return decoded.Bytes()[from:to], int64(len(stored)), nil
 }

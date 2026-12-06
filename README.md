@@ -23,10 +23,12 @@ against a space and tape. `CloseTape` stops future writes while keeping existing
 content readable. `Read` and `Pull` report `Closed` and the incarnation's stored
 `TotalBytes`; `Follow` writes the final content and returns when the tape closes. See the package examples for complete call shapes.
 
-`ReadRange` and `ReadTail` read part of a tape by position: a byte offset into
-the payload as it was appended, which retention never renumbers. `ReadRange`
-returns the bytes between two positions and `ReadTail` the last bytes with the
-`ResumeToken` for the end; both download only what holds those bytes.
+`ReadRange` writes part of a tape: the bytes between two offsets into what was
+appended, uncompressed, which retention never renumbers. `tape9.End` as the end
+offset reads through the tape's end. It downloads about the range rather than
+the whole tape, so a reader that records offsets as it appends can page through
+a long history. `Read`, `ReadRange` and `Pull` report the snapshot's `End` and
+the `Hidden` run of offsets retention removed.
 
 The SDK is available under the MIT License in [`LICENSE`](LICENSE).
 
