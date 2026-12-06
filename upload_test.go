@@ -1765,6 +1765,47 @@ func TestClientAppendRetriesCreateStreamWithGeneratedIdempotencyKey(t *testing.T
 	}
 }
 
+func TestClientAppendRetriesChunkAfterProxyLostTheServer(t *testing.T) {
+	var chunkCalls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/spaces/space/tapes":
+			_, _ = io.WriteString(w, `{"tape_id":"tape"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/spaces/space/tapes/tape/streams":
+			_, _ = io.WriteString(w, `{"stream_id":"stream-1"}`)
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/spaces/space/tapes/tape/streams/stream-1/chunks/0":
+			chunkCalls++
+			// A reverse proxy answers 502 when Tape closes the connection
+			// as it restarts.
+			if chunkCalls == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/spaces/space/tapes/tape/streams/stream-1/close":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := New(server.URL)
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	client.retryBase = time.Millisecond
+	client.retryMax = time.Millisecond
+	client.maxRetryTime = time.Second
+
+	if _, err := client.Append(context.Background(), "space", "tape", strings.NewReader("payload"), AppendOptions{}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if chunkCalls != 2 {
+		t.Fatalf("chunk calls = %d, want 2", chunkCalls)
+	}
+}
+
 func TestClientAppendWithSecretSendsHeaderOnWriteRequests(t *testing.T) {
 	seen := map[string]bool{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

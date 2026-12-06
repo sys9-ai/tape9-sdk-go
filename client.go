@@ -413,8 +413,13 @@ func readRetryableError(resp *http.Response) error {
 	}
 }
 
+// readResponseError classifies a failed response. Backpressure (429, 503)
+// and a proxy that lost the server (502, 504), as while Tape restarts, are
+// retryable: like a transport failure, the request may or may not have
+// reached Tape, so only replay-safe requests retry them.
 func readResponseError(resp *http.Response) error {
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusGatewayTimeout:
 		return readRetryableError(resp)
 	}
 	return readHTTPError(resp)

@@ -22,7 +22,8 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("http %d: %s", e.StatusCode, e.Body)
 }
 
-// RetryableError is an HTTP response that can be retried after backpressure.
+// RetryableError is an HTTP response that a replay-safe request can retry:
+// backpressure (429, 503) or a proxy that could not reach Tape (502, 504).
 type RetryableError struct {
 	// StatusCode is the HTTP response status code.
 	StatusCode int
