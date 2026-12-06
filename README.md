@@ -23,6 +23,13 @@ against a space and tape. `CloseTape` stops future writes while keeping existing
 content readable. `Read` and `Pull` report `Closed` and the incarnation's stored
 `TotalBytes`; `Follow` writes the final content and returns when the tape closes. See the package examples for complete call shapes.
 
+`ReadLatest` and `ReadBefore` read a tape backwards without downloading all of it.
+They return whole frames (one appended chunk each) with their absolute stored
+`Offset`, which retention never renumbers: `ReadLatest` returns the latest
+frames, and `ReadBefore` the frames before an `Offset` an earlier read returned.
+Each downloads only the Segments holding the frames it decodes, and needs a server
+that reports `segment_bytes` for each content part.
+
 The SDK is available under the MIT License in [`LICENSE`](LICENSE).
 
 ## Conditional batches

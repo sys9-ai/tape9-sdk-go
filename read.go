@@ -77,9 +77,11 @@ type ReadResult struct {
 }
 
 type contentPart struct {
-	ByteCount int64  `json:"byte_count"`
-	Source    string `json:"source"`
-	URL       string `json:"url"`
+	Offset       int64   `json:"offset"`
+	ByteCount    int64   `json:"byte_count"`
+	SegmentBytes []int64 `json:"segment_bytes"`
+	Source       string  `json:"source"`
+	URL          string  `json:"url"`
 }
 
 type contentResponse struct {
