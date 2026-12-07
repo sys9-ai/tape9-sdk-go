@@ -60,7 +60,7 @@ func TestAppendAfterConflictPreservesIdentityAndDoesNotFollowTail(t *testing.T) 
 			t.Error("predecessor changed")
 		}
 		w.WriteHeader(http.StatusConflict)
-		_, _ = io.WriteString(w, `{"code":"append_conflict","error":"conflict","tail_id":"batch-other"}`)
+		_, _ = io.WriteString(w, `{"code":"append_conflict","error":"conflict","tail_id":"batch-other","start":5,"end":9}`)
 	}))
 	defer server.Close()
 	client, err := New(server.URL)
@@ -69,7 +69,7 @@ func TestAppendAfterConflictPreservesIdentityAndDoesNotFollowTail(t *testing.T) 
 	}
 	result, err := client.AppendAfter(context.Background(), "space-one", "tape-one", []byte("payload"), AppendAfterOptions{After: "batch-before"})
 	var conflict *AppendConflictError
-	if !errors.As(err, &conflict) || conflict.TailID != "batch-other" {
+	if !errors.As(err, &conflict) || conflict.TailID != "batch-other" || *conflict.TailOffsets != (Span{From: 5, To: 9}) {
 		t.Fatalf("expected typed conflict with current tail, got %v", err)
 	}
 	if !IsValidID(result.AppendID) || puts != 1 {
@@ -137,7 +137,7 @@ func TestAppendAfterRejectsOversizeBeforeCreatingTape(t *testing.T) {
 func TestAppendStateReadsConditionalTail(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/spaces/space-one/tapes/with-batch/append-state" {
-			_, _ = io.WriteString(w, `{"tail_id":"batch-one"}`)
+			_, _ = io.WriteString(w, `{"tail_id":"batch-one","start":5,"end":9}`)
 			return
 		}
 		_, _ = io.WriteString(w, `{"tail_id":""}`)
@@ -148,12 +148,47 @@ func TestAppendStateReadsConditionalTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	state, err := client.AppendState(context.Background(), "space-one", "with-batch")
-	if err != nil || state.TailID != "batch-one" {
+	if err != nil || state.TailID != "batch-one" || *state.TailOffsets != (Span{From: 5, To: 9}) {
 		t.Fatalf("state=%+v err=%v", state, err)
 	}
 	state, err = client.AppendState(context.Background(), "space-one", "ordinary")
-	if err != nil || state.TailID != "" {
+	if err != nil || state != (AppendState{}) {
 		t.Fatalf("state=%+v err=%v", state, err)
+	}
+}
+
+func TestAppendAfterReportsTheBatchOffsets(t *testing.T) {
+	response := `{"append_id":"batch-one","start":5,"end":9}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			_, _ = io.WriteString(w, `{"tape_id":"tape-one"}`)
+			return
+		}
+		_, _ = io.WriteString(w, response)
+	}))
+	defer server.Close()
+	client, err := New(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	result, err := client.AppendAfter(ctx, "space-one", "tape-one", []byte("data"), AppendAfterOptions{AppendID: "batch-one"})
+	if err != nil || *result.Offsets != (Span{From: 5, To: 9}) {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+
+	// A Tape with unknown offsets omits both.
+	response = `{"append_id":"batch-one"}`
+	result, err = client.AppendAfter(ctx, "space-one", "tape-one", []byte("data"), AppendAfterOptions{AppendID: "batch-one"})
+	if err != nil || result.Offsets != nil {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+
+	response = `{"append_id":"batch-one","start":5}`
+	_, err = client.AppendAfter(ctx, "space-one", "tape-one", []byte("data"), AppendAfterOptions{AppendID: "batch-one"})
+	if err == nil {
+		t.Fatal("a response with only one offset must fail")
 	}
 }
 

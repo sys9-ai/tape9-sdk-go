@@ -54,6 +54,12 @@ conflict. `AppendState` reads the last conditional batch ID without reading cont
 An empty tail means no conditional batch has succeeded, not that the Tape is empty.
 Ordinary writes between conditional batches do not invalidate the latest retry.
 
+`result.Offsets` tells where an accepted batch sits among the offsets `ReadRange`
+reads: `ReadRange(ctx, spaceID, tapeID, result.Offsets.From, result.Offsets.To, w)`
+reads exactly that batch while retention keeps it. An exact retry reports the same
+`Offsets`, `AppendConflictError.TailOffsets` and `AppendState.TailOffsets` report the
+tail batch's, and all are nil when the Tape's offsets are unknown.
+
 An omitted `AppendID` is generated once and returned in `result`, including on
 error. Only a nil error acknowledges acceptance. `AppendAfter` accepts at most
 32 MiB of raw bytes, never splits the atomic batch, and retries the same encoded

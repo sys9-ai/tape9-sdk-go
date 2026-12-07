@@ -43,6 +43,12 @@ type AppendAfterResult struct {
 	AppendID string `json:"append_id"`
 	// LogicalBytes is the attempted raw payload size, not proof of acceptance.
 	LogicalBytes int64 `json:"logical_bytes"`
+	// Offsets is where the accepted batch sits among the offsets ReadRange
+	// reads: From where its first byte was appended and To after its last,
+	// equal for an empty batch. An exact retry reports the same Offsets. It is
+	// nil on error, or when the Tape's offsets are unknown because retention
+	// hid bytes before Tape counted their size.
+	Offsets *Span `json:"offsets,omitempty"`
 }
 
 // AppendConflictError reports the current tail when a conditional batch conflicts.
@@ -50,7 +56,11 @@ type AppendAfterResult struct {
 type AppendConflictError struct {
 	// TailID was the current batch at the server conflict boundary.
 	TailID string
-	cause  *HTTPError
+	// TailOffsets is the tail batch's offsets, as AppendAfterResult.Offsets
+	// reports them, or nil when unknown. A conflict whose TailID is the
+	// caller's own batch thus still tells where that batch was appended.
+	TailOffsets *Span
+	cause       *HTTPError
 }
 
 // Error implements error.
@@ -65,6 +75,9 @@ func (e *AppendConflictError) Unwrap() error { return e.cause }
 type AppendState struct {
 	// TailID is empty until the first successful AppendAfter, even on a nonempty Tape.
 	TailID string `json:"tail_id"`
+	// TailOffsets is the tail batch's offsets, as AppendAfterResult.Offsets
+	// reports them, or nil when there is no tail or its offsets are unknown.
+	TailOffsets *Span `json:"tail_offsets,omitempty"`
 }
 
 // AppendState reads a Tape's tail without creating it or reading its content.
@@ -93,14 +106,17 @@ func (c *Client) AppendState(ctx context.Context, spaceID, tapeID string) (Appen
 		}
 		var body struct {
 			TailID *string `json:"tail_id"`
+			Start  *int64  `json:"start"`
+			End    *int64  `json:"end"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 			return err
 		}
-		if body.TailID == nil || (*body.TailID != "" && !IsValidID(*body.TailID)) {
+		offsets, ok := appendOffsets(body.Start, body.End)
+		if body.TailID == nil || (*body.TailID != "" && !IsValidID(*body.TailID)) || !ok {
 			return fmt.Errorf("invalid append state response")
 		}
-		state = AppendState{TailID: *body.TailID}
+		state = AppendState{TailID: *body.TailID, TailOffsets: offsets}
 		return nil
 	})
 	return state, err
@@ -152,7 +168,7 @@ func (c *Client) AppendAfter(ctx context.Context, spaceID, tapeID string, payloa
 	// A nonempty scope must be bound or checked by create/reuse unless an
 	// earlier successful call already confirmed that immutable scope.
 	if pinned, ok := c.pinnedTapes.Get(key); ok && (opts.UsageScope == "" || opts.UsageScope == pinned.usageScope) {
-		err = c.putAppendAfter(ctx, spaceID, tapeID, payload, opts.After, result.AppendID, pinned.format)
+		result.Offsets, err = c.putAppendAfter(ctx, spaceID, tapeID, payload, opts.After, result.AppendID, pinned.format)
 		// Only the API's own 404 proves the Tape is gone; a proxy's 404 stays an error.
 		if message, ok := httpAPIErrorMessage(err, http.StatusNotFound); !ok || (message != "tape not found" && message != "space not found") {
 			return result, err
@@ -163,20 +179,21 @@ func (c *Client) AppendAfter(ctx context.Context, spaceID, tapeID string, payloa
 	if err != nil {
 		return result, err
 	}
-	err = c.putAppendAfter(ctx, spaceID, tapeID, payload, opts.After, result.AppendID, format)
+	result.Offsets, err = c.putAppendAfter(ctx, spaceID, tapeID, payload, opts.After, result.AppendID, format)
 	if err == nil {
 		c.pinnedTapes.Add(key, pinnedTape{format: format, usageScope: opts.UsageScope})
 	}
 	return result, err
 }
 
-// putAppendAfter sends one encoded batch to an existing Tape.
-func (c *Client) putAppendAfter(ctx context.Context, spaceID, tapeID string, payload []byte, after, appendID string, format payloadFormat) error {
+// putAppendAfter sends one encoded batch to an existing Tape and returns its
+// offsets.
+func (c *Client) putAppendAfter(ctx context.Context, spaceID, tapeID string, payload []byte, after, appendID string, format payloadFormat) (*Span, error) {
 	var encoded []byte
 	if format == payloadFormatFramedZstdV1 && len(payload) > 0 {
 		encoder, err := newFramedZstdEncoder()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		defer encoder.Close()
 		// Preserve the existing read format's bounded frames, but send all of
@@ -189,8 +206,9 @@ func (c *Client) putAppendAfter(ctx context.Context, spaceID, tapeID string, pay
 		encoded = bytes.Clone(payload)
 	}
 	if len(encoded) > maxAppendAfterPayloadBytes {
-		return fmt.Errorf("conditional payload exceeds %d stored bytes", maxAppendAfterPayloadBytes)
+		return nil, fmt.Errorf("conditional payload exceeds %d stored bytes", maxAppendAfterPayloadBytes)
 	}
+	var offsets *Span
 	err := c.doWithRetry(ctx, func(attemptCtx context.Context) error {
 		attemptCtx, cancel := context.WithTimeout(attemptCtx, c.requestTimeout)
 		defer cancel()
@@ -212,12 +230,18 @@ func (c *Client) putAppendAfter(ctx context.Context, spaceID, tapeID string, pay
 		}
 		var body struct {
 			AppendID string `json:"append_id"`
+			Start    *int64 `json:"start"`
+			End      *int64 `json:"end"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 			return err
 		}
 		if body.AppendID != appendID {
 			return fmt.Errorf("append response does not identify this batch")
+		}
+		var ok bool
+		if offsets, ok = appendOffsets(body.Start, body.End); !ok {
+			return fmt.Errorf("append response has invalid offsets")
 		}
 		return nil
 	})
@@ -226,10 +250,30 @@ func (c *Client) putAppendAfter(ctx context.Context, spaceID, tapeID string, pay
 		var body struct {
 			Code   string  `json:"code"`
 			TailID *string `json:"tail_id"`
+			Start  *int64  `json:"start"`
+			End    *int64  `json:"end"`
 		}
 		if json.Unmarshal([]byte(httpErr.Body), &body) == nil && body.Code == "append_conflict" && body.TailID != nil {
-			err = &AppendConflictError{TailID: *body.TailID, cause: httpErr}
+			if tailOffsets, ok := appendOffsets(body.Start, body.End); ok {
+				err = &AppendConflictError{TailID: *body.TailID, TailOffsets: tailOffsets, cause: httpErr}
+			}
 		}
 	}
-	return err
+	if err != nil {
+		return nil, err
+	}
+	return offsets, nil
+}
+
+// appendOffsets reads a batch's offsets from a response's start and end,
+// which a Tape with unknown offsets omits. It reports false for a response
+// that is not one of these two shapes.
+func appendOffsets(start, end *int64) (*Span, bool) {
+	if start == nil && end == nil {
+		return nil, true
+	}
+	if start == nil || end == nil || *start < 0 || *end < *start {
+		return nil, false
+	}
+	return &Span{From: *start, To: *end}, true
 }
